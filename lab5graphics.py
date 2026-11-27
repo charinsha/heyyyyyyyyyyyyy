@@ -7,6 +7,159 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtGui import QPixmap, QImage
 from PyQt5.QtCore import Qt
+from dataclasses import dataclass
+
+
+@dataclass
+class NetpbmImage:
+    width: int
+    height: int
+    pixels: list
+
+
+def _read_token(f):
+    token = b""
+    while True:
+        ch = f.read(1)
+        if not ch:
+            return token
+        if ch == b"#":
+            while ch and ch not in b"\r\n":
+                ch = f.read(1)
+            continue
+        if ch in b" \t\r\n":
+            if token:
+                return token
+            continue
+        token += ch
+
+
+def read_netpbm(path):
+    with open(path, "rb") as f:
+        magic = _read_token(f)
+        if not magic:
+            raise ValueError("Файл Netpbm повреждён или пуст.")
+        if magic not in (b"P1", b"P2", b"P3", b"P4", b"P5", b"P6"):
+            raise ValueError("Неизвестный формат Netpbm.")
+
+        width = int(_read_token(f))
+        height = int(_read_token(f))
+        if width <= 0 or height <= 0:
+            raise ValueError("Размеры изображения должны быть положительными.")
+
+        if magic in (b"P1", b"P4"):
+            max_value = 1
+        else:
+            max_value = int(_read_token(f))
+            if max_value <= 0:
+                raise ValueError("Некорректное максимальное значение Netpbm.")
+
+        pixels = []
+
+        if magic == b"P3":
+            for _ in range(height):
+                row = []
+                for _ in range(width):
+                    r = int(_read_token(f)); g = int(_read_token(f)); b = int(_read_token(f))
+                    row.append((round(255*r/max_value), round(255*g/max_value), round(255*b/max_value)))
+                pixels.append(row)
+
+        elif magic == b"P2":
+            for _ in range(height):
+                row = []
+                for _ in range(width):
+                    v = round(255 * int(_read_token(f)) / max_value)
+                    row.append((v, v, v))
+                pixels.append(row)
+
+        elif magic == b"P1":
+            for _ in range(height):
+                row = []
+                for _ in range(width):
+                    v = 0 if int(_read_token(f)) else 255
+                    row.append((v, v, v))
+                pixels.append(row)
+
+        else:
+            # ФИКС: пропускаем ВСЕ пробельные символы после maxval
+            while True:
+                ch = f.read(1)
+                if not ch:
+                    break
+                if ch not in b" \t\r\n\x0b\x0c":
+                    f.seek(-1, 1)  # возвращаем прочитанный байт обратно
+                    break
+
+            if magic == b"P6":
+                row_bytes = width * 3 * (1 if max_value < 256 else 2)
+                for _ in range(height):
+                    raw = f.read(row_bytes)
+                    if len(raw) < row_bytes:
+                        raise ValueError("Недостаточно данных P6.")
+                    if max_value < 256:
+                        vals = raw
+                    else:
+                        vals = [int.from_bytes(raw[i:i+2], "big") for i in range(0, len(raw), 2)]
+                    row = []
+                    for x in range(width):
+                        r, g, b = vals[3*x], vals[3*x+1], vals[3*x+2]
+                        row.append((round(255*r/max_value), round(255*g/max_value), round(255*b/max_value)))
+                    pixels.append(row)
+
+            elif magic == b"P5":
+                row_bytes = width * (1 if max_value < 256 else 2)
+                for _ in range(height):
+                    raw = f.read(row_bytes)
+                    if len(raw) < row_bytes:
+                        raise ValueError("Недостаточно данных P5.")
+                    if max_value < 256:
+                        vals = raw
+                    else:
+                        vals = [int.from_bytes(raw[i:i+2], "big") for i in range(0, len(raw), 2)]
+                    row = []
+                    for x in range(width):
+                        v = round(255 * vals[x] / max_value)
+                        row.append((v, v, v))
+                    pixels.append(row)
+
+            elif magic == b"P4":
+                row_bytes = (width + 7) // 8
+                for _ in range(height):
+                    raw = f.read(row_bytes)
+                    if len(raw) < row_bytes:
+                        raise ValueError("Недостаточно данных P4.")
+                    row = []
+                    for x in range(width):
+                        bit = (raw[x // 8] >> (7 - (x % 8))) & 1
+                        v = 0 if bit else 255
+                        row.append((v, v, v))
+                    pixels.append(row)
+
+    return NetpbmImage(width, height, pixels)
+
+def write_ppm_p3(path, image):
+    with open(path, "w", encoding="ascii") as f:
+        f.write("P3\n")
+        f.write(f"{image.width} {image.height}\n255\n")
+        for row in image.pixels:
+            values = []
+            for r, g, b in row:
+                values.extend((str(r), str(g), str(b)))
+            f.write(" ".join(values) + "\n")
+
+
+def netpbm_to_pil(image):
+    arr = np.array(image.pixels, dtype=np.uint8)
+    return Image.fromarray(arr, mode="RGB")
+
+
+def pil_to_netpbm(im):
+    im = im.convert("RGB")
+    arr = np.asarray(im, dtype=np.uint8)
+    pixels = [[tuple(int(c) for c in arr[y, x]) for x in range(im.width)]
+              for y in range(im.height)]
+    return NetpbmImage(im.width, im.height, pixels)
+
 
 def compress_brightness(img: Image.Image, lo=0.50, hi=0.90) -> Image.Image:
     arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
@@ -65,6 +218,7 @@ def pil_to_qpixmap(im: Image.Image) -> QPixmap:
     qim = QImage(data, im.width, im.height, QImage.Format_RGBA8888)
     return QPixmap.fromImage(qim.copy())
 
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -96,7 +250,7 @@ class MainWindow(QMainWindow):
             QLabel {
                 background: transparent;
                 color: #dcdcdc;
-                border: none;               /* <-- ключевое: убираем рамку у всех QLabel */
+                border: none;
             }
             QLineEdit {
                 color: #e6e6e6;
@@ -109,7 +263,6 @@ class MainWindow(QMainWindow):
 
         root = QVBoxLayout(central)
 
-        # -------- кнопки --------
         panel = QHBoxLayout()
         root.addLayout(panel)
         self.btn_load_base = QPushButton("  Загрузить нижний  ")
@@ -122,7 +275,6 @@ class MainWindow(QMainWindow):
             panel.addWidget(b)
         panel.addStretch(1)
 
-        # -------- проценты --------
         panel2 = QHBoxLayout()
         root.addLayout(panel2)
         panel2.addWidget(QLabel("Нижняя граница, %:"))
@@ -133,7 +285,6 @@ class MainWindow(QMainWindow):
         panel2.addWidget(self.edit_hi)
         panel2.addStretch(1)
 
-        # -------- превью --------
         grid = QGridLayout()
         root.addLayout(grid, stretch=1)
         self.lbl_base = QLabel("Нижний слой")
@@ -155,19 +306,27 @@ class MainWindow(QMainWindow):
     def _ask_image(self, title):
         path, _ = QFileDialog.getOpenFileName(
             self, title, "",
-            "Изображения (*.png *.jpg *.jpeg *.bmp *.gif);;Все файлы (*.*)")
+            "Netpbm (*.ppm *.pgm *.pbm *.pnm);;Все файлы (*.*)")
         return path
 
     def load_base(self):
         p = self._ask_image("Выберите нижний слой")
         if not p: return
-        self.img_base = Image.open(p)
+        try:
+            self.img_base = netpbm_to_pil(read_netpbm(p))
+        except (OSError, ValueError) as e:
+            QMessageBox.critical(self, "Ошибка Netpbm", str(e))
+            return
         self._show(self.lbl_base, self.img_base)
 
     def load_top(self):
         p = self._ask_image("Выберите верхний слой")
         if not p: return
-        self.img_top = Image.open(p)
+        try:
+            self.img_top = netpbm_to_pil(read_netpbm(p))
+        except (OSError, ValueError) as e:
+            QMessageBox.critical(self, "Ошибка Netpbm", str(e))
+            return
         self._show(self.lbl_top, self.img_top)
 
     def do_brightness(self):
@@ -201,9 +360,12 @@ class MainWindow(QMainWindow):
             return
         p, _ = QFileDialog.getSaveFileName(
             self, "Сохранить результат", "",
-            "PNG (*.png);;JPEG (*.jpg);;BMP (*.bmp)")
+            "Netpbm PPM P3 (*.ppm)")
         if not p: return
-        self.img_res.save(p)
+        try:
+            write_ppm_p3(p, pil_to_netpbm(self.img_res))
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка сохранения", str(e))
 
     def _show(self, label: QLabel, im: Image.Image):
         if im is None:
@@ -212,6 +374,7 @@ class MainWindow(QMainWindow):
         label.setPixmap(pm.scaled(label.size(),
                                   Qt.KeepAspectRatio,
                                   Qt.SmoothTransformation))
+
 
 def main():
     app = QApplication(sys.argv)
